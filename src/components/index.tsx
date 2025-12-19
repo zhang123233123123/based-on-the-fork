@@ -480,16 +480,87 @@ export const Page: React.FC = () => {
     }
   };
 
-  const getPersonalProfile = () => {
+  const PERSONAL_KEYS: (keyof ResumeConfig)[] = [
+    'profile',
+    'aboutme',
+    'skillList',
+    'awardList',
+    'educationList',
+    'workList',
+    'avatar',
+  ];
+
+  const isProfileLike = (data: any) => {
+    if (!data || typeof data !== 'object') return false;
+    const profileFields = [
+      'name',
+      'mobile',
+      'email',
+      'github',
+      'zhihu',
+      'workExpYear',
+      'workPlace',
+      'positionTitle',
+    ];
+    return profileFields.some(field => !_.isNil((data as any)[field]));
+  };
+
+  const normalizePersonalData = (
+    data: any
+  ): Partial<ResumeConfig> | undefined => {
+    if (!data || typeof data !== 'object') return undefined;
+    const hasSectionKey = PERSONAL_KEYS.some(key => key in data);
+    if (!hasSectionKey && !isProfileLike(data)) return undefined;
+
+    const result: Partial<ResumeConfig> = {};
+    const profile =
+      (data as any).profile || (isProfileLike(data) ? data : null);
+    if (profile) {
+      result.profile = profile;
+    }
+
+    PERSONAL_KEYS.forEach(key => {
+      if (key === 'profile') return;
+      if (key in (data as any)) {
+        (result as any)[key] = (data as any)[key];
+      }
+    });
+    return result;
+  };
+
+  const getPersonalProfile = (): Partial<ResumeConfig> | undefined => {
     if (typeof window === 'undefined') return undefined;
     try {
       const saved = window.localStorage.getItem('resume_personal_profile');
       if (!saved) return undefined;
       const parsed = JSON.parse(saved);
-      // 兼容历史存储结构：可能是完整简历 JSON，也可能只有 profile
-      return parsed?.profile || parsed || undefined;
+      return normalizePersonalData(parsed);
     } catch (err) {}
     return undefined;
+  };
+
+  const mergePersonalData = (
+    base: ResumeConfig,
+    personal?: Partial<ResumeConfig>
+  ): ResumeConfig => {
+    if (!personal) return base;
+    const merged = { ...base } as ResumeConfig;
+    if (personal.profile) {
+      merged.profile = { ...(merged.profile || {}), ...personal.profile };
+    }
+    ([
+      'aboutme',
+      'skillList',
+      'awardList',
+      'educationList',
+      'workList',
+      'avatar',
+    ] as (keyof ResumeConfig)[]).forEach(key => {
+      if (key in personal) {
+        (merged as any)[key] = (personal as any)[key];
+      }
+    });
+    return merged;
   };
 
   const fetchServerResume = useCallback(async () => {
@@ -607,11 +678,14 @@ export const Page: React.FC = () => {
       message.warning('未找到可用模版');
       return;
     }
-    const profile = getPersonalProfile();
-    const merged: ResumeConfig = {
-      ...target.data,
-      profile: profile || config?.profile || target.data.profile,
-    };
+    const personalData = getPersonalProfile();
+    const merged = mergePersonalData(
+      {
+        ...target.data,
+        profile: config?.profile || target.data.profile,
+      } as ResumeConfig,
+      personalData
+    );
     if (!merged.profile) {
       merged.profile = config?.profile || {
         name: '',
@@ -823,25 +897,29 @@ export const Page: React.FC = () => {
       return false;
     }
     const { resumeData } = await loadAiSourceData();
-    const baseResume = resumeData || config;
+    const personalData = getPersonalProfile();
+    const baseResume = mergePersonalData(
+      ensureResumeSections(resumeData || config),
+      personalData
+    );
     if (!baseResume) {
       message.warning('暂无可用的简历数据');
       return false;
     }
-    const storedProfile = getPersonalProfile();
+    const personalProfile = personalData?.profile;
     const baseProfile = baseResume.profile;
-    if (!storedProfile && !baseProfile) {
+    if (!personalProfile && !baseProfile) {
       message.warning('请先在“个人信息”页面填写并保存');
       return false;
     }
-    const finalProfile = storedProfile || baseProfile || {};
+    const finalProfile = personalProfile || baseProfile || {};
     const profileChanged =
       !baseProfile || !_.isEqual(baseProfile, finalProfile);
-    if (!profileChanged) return true;
-    const payload: ResumeConfig = {
-      ...baseResume,
-      profile: finalProfile,
-    } as ResumeConfig;
+    if (!profileChanged) {
+      changeConfig(baseResume);
+      return true;
+    }
+    const payload: ResumeConfig = { ...baseResume, profile: finalProfile };
     const prompt = `You are a resume optimizer. Update ONLY the profile/basic info section using the provided personal profile, keep other sections unchanged. Preserve JSON structure, theme, template, titleNameMap. Return pure JSON.\nPersonal profile: ${JSON.stringify(
       finalProfile
     )}\nCurrent resume: ${JSON.stringify(payload)}`;
@@ -863,14 +941,12 @@ export const Page: React.FC = () => {
       return;
     }
     const { resumeData, experiencePool } = await loadAiSourceData();
-    const baseResume = ensureResumeSections(resumeData || config);
-    const personalProfile = getPersonalProfile();
-    if (personalProfile) {
-      baseResume.profile = {
-        ...baseResume.profile,
-        ...personalProfile,
-      };
-    }
+    const personalData = getPersonalProfile();
+    const baseResume = mergePersonalData(
+      ensureResumeSections(resumeData || config),
+      personalData
+    );
+    const personalProfile = personalData?.profile;
     const poolText = experiencePool?.length
       ? `\nExperience pool (JSON array of candidates): ${JSON.stringify(
           experiencePool
@@ -908,13 +984,16 @@ export const Page: React.FC = () => {
     setSelectionChecked({});
     try {
       const { resumeData, experiencePool } = await loadAiSourceData();
-      const baseResume = resumeData || config;
+      const personalData = getPersonalProfile();
+      const baseResume = mergePersonalData(
+        ensureResumeSections(resumeData || config),
+        personalData
+      );
       if (!baseResume) {
         message.warning('暂无可用的简历数据');
         return;
       }
       setSelectionBaseResume(baseResume);
-      const profile = getPersonalProfile() || baseResume.profile;
       const poolPayload = experiencePool.map(item => ({ ...item }));
       const prompt = `You are a resume assistant. Based on the job description and the candidate's full resume plus experience pool, select only the most relevant work and project experiences. Respond with JSON: { "workExpList": [ { "item": { ... }, "reason": "...", "confidence": 0.85, "sourceId": "_id" } ], "projectList": [...] }. Only include modules with matches. Keep \"_id\" when referencing existing pool items so we can update them.\nJob description: ${jobDesc}\nCurrent resume JSON: ${JSON.stringify(
         baseResume
